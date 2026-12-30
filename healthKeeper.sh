@@ -9,6 +9,12 @@ MAX_CHECK_RETRY_COUNT=2
 
 CHECK_FAILED=0
 
+# 国内检测接口：连接最多等待10秒，整个请求最多等待30秒。
+readonly DOMESTIC_CONNECT_TIMEOUT=10
+readonly DOMESTIC_REQUEST_TIMEOUT=30
+# 国外TCP检测：连接最多等待10秒。
+readonly OUTSIDE_CONNECT_TIMEOUT=10
+
 readonly V2RAY_AGENT_INSTALL_PATH="/etc/v2ray-agent/install.sh"
 if [[ -f "/etc/v2ray-agent/xray/conf/02_VLESS_TCP_inbounds.json" ]]; then
     domain=$(jq -r .inbounds[0].streamSettings.tlsSettings.certificates[0].myCurrentDomain /etc/v2ray-agent/xray/conf/02_VLESS_TCP_inbounds.json)
@@ -25,6 +31,20 @@ debug() { echo -e "\033[33m\033[01m$*\033[0m"; }   # 黄色
 reading() { read -rp "$(info "$1")" "$2"; }
 
 
+check_domestic_tcp() {
+    local status_code curl_exit=0
+    status_code=$(curl -sS --connect-timeout "$DOMESTIC_CONNECT_TIMEOUT" \
+        --max-time "$DOMESTIC_REQUEST_TIMEOUT" -o /dev/null -w "%{http_code}" \
+        "https://villey.cn/check_port?domain=$1&port=$2") || curl_exit=$?
+    echo "HTTP Status Code: $status_code"
+    if [[ "$curl_exit" -ne 0 ]]; then
+        echo "Domestic check request failed (curl exit: $curl_exit)"
+        return 1
+    fi
+    # 保留原有HTTP 1xx至4xx判定；000、无效状态码和5xx均视为失败。
+    [[ "$status_code" =~ ^[1-4][0-9][0-9]$ ]]
+}
+
 check_ip() {
     echo "======================== [$(date +"%Y-%m-%d %H:%M:%S")] ================================="
     domain=$(jq -r .inbounds[0].settings.clients[0].add /etc/v2ray-agent/xray/conf/02_VLESS_TCP_inbounds.json)
@@ -37,17 +57,13 @@ check_ip() {
 
     local ret_inside
     echo "Auto test with: ${domain}:${port}"
-    status_code=$(curl -s -o /dev/null -w "%{http_code}" "https://villey.cn/check_port?domain=$domain&port=$port")
-
-    # 判断状态码是否 >= 500
-    if [[ "$status_code" -ge 500 ]]; then
-        tcp_status="fail"
-    else
+    if check_domestic_tcp "$domain" "$port"; then
         tcp_status="success"
+    else
+        tcp_status="fail"
     fi
 
     # 输出结果
-    echo "HTTP Status Code: $status_code"
     echo "TCP Status: $tcp_status, Time: $(date +"%Y-%m-%d %H:%M:%S")"
     if [ "$tcp_status" == "success" ]; then
         ret_inside=0
@@ -66,7 +82,7 @@ check_ip() {
     local ret_outside
     echo "Checking server [outside]..."
     # 检查端口连接是否成功
-    if nc -z "$domain" "$port" >/dev/null 2>&1; then
+    if nc -z -w "$OUTSIDE_CONNECT_TIMEOUT" "$domain" "$port" >/dev/null 2>&1; then
         echo "outside连接成功：$domain:$port"
         ret_outside=0
         outside_tcp="国外: TCP可用"
@@ -607,17 +623,13 @@ _test_run() {
     port=$(jq -r .inbounds[0].port /etc/v2ray-agent/xray/conf/02_VLESS_TCP_inbounds.json)
 	port=8503
     echo "Auto test with: ${domain}:${port}"
-    status_code=$(curl -s -o /dev/null -w "%{http_code}" "https://villey.cn/check_port?domain=$domain&port=$port")
-
-    # 判断状态码是否 >= 500
-    if [[ "$status_code" -ge 500 ]]; then
-        tcp_status="fail"
-    else
+    if check_domestic_tcp "$domain" "$port"; then
         tcp_status="success"
+    else
+        tcp_status="fail"
     fi
 
     # 输出结果
-    echo "HTTP Status Code: $status_code"
     echo "TCP Status: $tcp_status"
     # ensure_server_configs
 }
